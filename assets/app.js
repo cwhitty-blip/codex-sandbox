@@ -547,6 +547,7 @@ function normalizeState(nextState) {
 }
 
 function saveState() {
+  if (demoMode()) return;
   if (backend?.live || portalMode.active) {
     localStorage.removeItem(STORAGE_KEY);
     return;
@@ -1348,6 +1349,7 @@ async function loadLiveState() {
     { data: fields, error: fieldsError },
     { data: jobs, error: jobsError },
     { data: entitlement, error: entitlementError },
+    { data: updateStatuses, error: updateStatusError },
   ] =
     await Promise.all([
       backend.client.from("companies").select("*").eq("id", companyId).single(),
@@ -1359,6 +1361,7 @@ async function loadLiveState() {
         .eq("company_id", companyId)
         .order("created_at", { ascending: false }),
       backend.client.rpc("get_my_company_entitlement").maybeSingle(),
+      backend.client.rpc("get_job_update_statuses", { target_company_id: companyId }),
     ]);
 
   if (companyError) throw companyError;
@@ -1406,8 +1409,11 @@ async function loadLiveState() {
       options: Array.isArray(field.options) ? field.options : [],
     })),
   };
-  state.jobs = (jobs || []).map(mapDbJob);
-  await hydrateDocumentUrls();
+  const statusByJob = new Map((updateStatuses || []).map((row) => [row.job_id, row.update_status]));
+  state.jobs = (jobs || []).map((row) => ({
+    ...mapDbJob(row),
+    customerUpdateStatus: updateStatusError ? "unavailable" : statusByJob.get(row.id),
+  }));
   selectedJobId = state.jobs.some((job) => job.id === previousSelectedJobId)
     ? previousSelectedJobId
     : state.jobs[0]?.id || null;
@@ -1416,16 +1422,20 @@ async function loadLiveState() {
     : selectedJobId;
 }
 
-async function hydrateDocumentUrls() {
-  if (!backend.client) return;
-  const documents = state.jobs.flatMap((job) => job.documents || []).filter((doc) => doc.storagePath);
-  await Promise.all(documents.map(async (doc) => {
-    const { data, error } = await backend.client.storage.from(DOCUMENT_BUCKET).createSignedUrl(doc.storagePath, 60 * 60);
-    if (!error && data?.signedUrl) {
-      doc.previewUrl = data.signedUrl;
-      doc.stored = true;
-    }
-  }));
+async function openContractorDocument(job, documentId) {
+  const doc = job?.documents.find((item) => item.id === documentId);
+  if (!backend.live || !doc?.storagePath) return;
+  const tab = window.open("about:blank", "_blank");
+  if (!tab) throw new Error("Allow pop-ups to open the file.");
+  tab.opener = null;
+  try {
+    const { data, error } = await backend.client.storage.from(DOCUMENT_BUCKET).createSignedUrl(doc.storagePath, 300);
+    if (error || !data?.signedUrl) throw new Error("Could not open the file. Please try again.");
+    tab.location.replace(data.signedUrl);
+  } catch (error) {
+    tab.close();
+    throw error;
+  }
 }
 
 function portalTokenFromUrl() {
@@ -2213,6 +2223,13 @@ function renderJobDetail() {
   }
 
   const estimate = estimateFor(job);
+  const updateLabel = {
+    queued: "Queued",
+    accepted: "Accepted by email provider",
+    failed: "Last attempt failed",
+    unconfirmed: "Provider acceptance unconfirmed",
+    unavailable: "Status unavailable",
+  }[job.customerUpdateStatus];
   const activeDocuments = job.documents.filter((doc) => doc.status !== "Archived");
   const archivedDocuments = job.documents.filter((doc) => doc.status === "Archived");
   const visibleDocs = activeDocuments.filter((doc) => doc.visibility === "Customer Visible").length;
@@ -2224,20 +2241,32 @@ function renderJobDetail() {
   const billingProvider = state.settings.billingConnected ? state.settings.billingProvider : "Billing not configured";
   const trade = tradeForCode(job.industry);
   const showTrade = multiTradeEnabled() || !activeTradeCodes().includes(job.industry);
+  const canEmail = canManageWorkspace() && Boolean(job.customerEmail);
+  const nextAction = job.archivedAt || job.jobStatus === "Paid" ? null
+    : job.jobStatus === "Complete" ? ["mark-paid", "Mark paid", "circle-check"]
+    : job.estimateDecision?.documentId === estimate?.id && job.estimateDecision?.status === "changes"
+      ? ["review-estimate", "Review requested changes", "message-square-text"]
+      : !estimate && ["Inspected", "Estimate sent"].includes(job.jobStatus)
+        ? ["upload-estimate", "Upload estimate", "file-up"]
+        : estimate && job.acceptedEstimate?.id !== estimate.id && job.estimateDecision?.documentId !== estimate.id && canEmail
+          ? ["send-email", "Share estimate link", "send"]
+          : !nextAppointment ? ["schedule-job", "Schedule visit", "calendar-plus"]
+            : ["edit-job", "Edit job", "pencil-line"];
   els.detailTitle.textContent = job.name;
   els.detailStatus.textContent = job.jobStatus;
   els.detailStatus.dataset.status = job.jobStatus;
   els.jobDetail.classList.remove("empty-state");
   els.jobDetail.innerHTML = `
     <div class="detail-actions">
-      <button class="primary-button" data-action="edit-job" data-requires-write type="button">${iconMarkup("pencil-line")}<span>Edit job</span></button>
-      ${canManageWorkspace() ? `<button class="ghost-button" data-action="send-email" data-requires-write type="button">${iconMarkup("send")}<span>Send customer link</span></button>` : ""}
+      ${nextAction?.[0] !== "edit-job" ? `<button class="ghost-button" data-action="edit-job" data-requires-write type="button">${iconMarkup("pencil-line")}<span>Edit job</span></button>` : ""}
+      ${canEmail && nextAction?.[0] !== "send-email" ? `<button class="ghost-button" data-action="send-email" data-requires-write type="button">${iconMarkup("send")}<span>Send customer link</span></button>` : ""}
     </div>
     ${job.actionMessage ? `<div class="action-feedback" role="status">${iconMarkup("info")}<span>${escapeHtml(job.actionMessage)}</span></div>` : ""}
     <section class="job-focus">
       <div class="job-focus-action">
         <span class="eyebrow">What happens next</span>
-        <strong>${escapeHtml(job.nextAction || "Set the next action for this job")}</strong>
+        ${job.nextAction ? `<strong>${escapeHtml(job.nextAction)}</strong>` : ""}
+        ${nextAction ? `<button class="primary-button inline-section-action" data-action="${nextAction[0]}" ${nextAction[0] === "review-estimate" ? "" : "data-requires-write"} type="button">${iconMarkup(nextAction[2])}<span>${nextAction[1]}</span></button>` : ""}
       </div>
       <div class="job-contact-line">
         <span>${iconMarkup("user-round")}<strong>${escapeHtml(job.customerName)}</strong></span>
@@ -2251,6 +2280,7 @@ function renderJobDetail() {
       <div><span>Estimate</span><strong>${escapeHtml(estimateStatus(job))}</strong></div>
       <div><span>Parts</span><strong>${escapeHtml(job.materialStatus)}</strong></div>
     </div>
+    <p class="fine-print">Latest customer update: <strong>${updateLabel || "No update recorded"}</strong></p>
     <section class="plain-section estimate-summary">
       <h3>Estimate</h3>
       ${renderContractorEstimateStatus(job, estimate)}
@@ -2342,7 +2372,12 @@ function renderContractorEstimateStatus(job, estimate) {
 }
 
 function renderDocumentOpenAction(doc, label = "Open file") {
-  const previewUrl = safeExternalUrl(doc.previewUrl);
+  if (backend.live && !portalMode.active && doc.storagePath) {
+    return `<button class="text-button document-open-link" data-action="open-stored-document" data-doc-id="${escapeHtml(doc.id)}" type="button">${iconMarkup("external-link")}<span>${escapeHtml(label)}</span></button>`;
+  }
+  const previewUrl = demoMode() && doc.previewUrl?.startsWith(`blob:${window.location.origin}/`)
+    ? doc.previewUrl
+    : safeExternalUrl(doc.previewUrl);
   if (previewUrl) {
     return `<a class="document-open-link" href="${escapeHtml(previewUrl)}" target="_blank" rel="noopener noreferrer">${iconMarkup("external-link")}<span>${escapeHtml(label)}</span></a>`;
   }
@@ -2452,10 +2487,7 @@ function renderCustomerUploadList(documents) {
     <div class="document-list uploaded-document-list">
       ${documents
         .map((doc) => {
-          const previewUrl = safeExternalUrl(doc.previewUrl);
-          const openLink = previewUrl
-            ? `<a class="document-open-link" href="${escapeHtml(previewUrl)}" target="_blank" rel="noopener noreferrer">${iconMarkup("external-link")}<span>Open file</span></a>`
-            : "";
+          const openLink = renderDocumentOpenAction(doc);
           return `
             <div class="document-row">
               <span>
@@ -2535,7 +2567,9 @@ function renderCustomerPortal() {
   const invoiceUrl = safeExternalUrl(job.invoiceUrl);
   const nextAppointment = nextOccurrenceForJob(job);
   els.customerPortal.innerHTML = `
-    ${!portalMode.active ? `
+    ${portalMode.active && demoMode() ? `
+      <button class="text-button" data-action="demo-back-to-staff" type="button">Back to staff view</button>
+    ` : !portalMode.active ? `
       <div class="customer-view-toolbar">
         <button class="text-button workflow-back-button" data-action="back-to-customer-list" type="button">${iconMarkup("arrow-left")}<span>Back to customer list</span></button>
       </div>
@@ -2627,7 +2661,9 @@ function renderEstimateAcceptance(job, estimate) {
                 ? `<iframe class="estimate-pdf-frame" src="${escapeHtml(pdfPreviewUrl)}" title="${escapeHtml(estimate.name)} preview"></iframe>`
                 : uploadedFileUrl
                   ? `<a class="ghost-button" href="${escapeHtml(uploadedFileUrl)}" target="_blank" rel="noopener noreferrer">${iconMarkup("external-link")}<span>Open uploaded file</span></a>`
-                  : `<small>Preview unavailable. Please contact the contractor for the estimate file.</small>`
+                  : backend.live && !portalMode.active && estimate.storagePath
+                    ? renderDocumentOpenAction(estimate, "Open uploaded estimate")
+                    : `<small>Preview unavailable. Please contact the contractor for the estimate file.</small>`
             }
           </div>
         `
@@ -3145,6 +3181,7 @@ async function notifyCustomerOfJobUpdate(jobId, savedMessage = "Change saved.", 
   }
   if (!backend.live) {
     activatePortalAccess(job, "email");
+    job.customerUpdateStatus = "queued";
     job.timeline.push(`Customer update queued: ${customerChanges.join("; ")}`);
     showToast(`${savedMessage} Customer update queued for the next email window.`, "success");
     render();
@@ -3167,6 +3204,7 @@ async function notifyCustomerOfJobUpdate(jobId, savedMessage = "Change saved.", 
     showToast(`${savedMessage} Customer update could not be confirmed.`, "error");
     return false;
   }
+  job.customerUpdateStatus = "queued";
   job.actionMessage = "Customer update queued for 10 AM, 4 PM, or 9 PM.";
   showToast(`${savedMessage} Customer update queued for the next email window.`, "success");
   render();
@@ -3216,10 +3254,9 @@ async function uploadLiveDocumentFile(job, file) {
       upsert: false,
     });
   if (error) throw error;
-  const { data } = await backend.client.storage.from(DOCUMENT_BUCKET).createSignedUrl(storagePath, 60 * 60);
   return {
     storagePath,
-    previewUrl: data?.signedUrl || "",
+    previewUrl: "",
   };
 }
 
@@ -3300,7 +3337,7 @@ async function uploadPortalDocuments(files, docType) {
 async function addDocuments(files, uploadedBy, docType = "Other") {
   const job = uploadedBy === "Customer" ? customerJob() : selectedJob();
   if (!job || !files.length) return;
-  if (portalMode.active && uploadedBy === "Customer") {
+  if (portalMode.active && !demoMode() && uploadedBy === "Customer") {
     await uploadPortalDocuments(Array.from(files), docType);
     return;
   }
@@ -3385,6 +3422,7 @@ async function addDocuments(files, uploadedBy, docType = "Other") {
     job.timeline.push("Estimate shared with customer");
   } else if (uploadedBy === "Customer") {
     job.timeline.push("Customer uploaded a file");
+    render();
   } else {
     job.timeline.push(`${uploadedBy} uploaded ${files.length} document${files.length === 1 ? "" : "s"}`);
   }
@@ -3516,7 +3554,7 @@ async function acceptEstimate(docId) {
   const job = customerJob();
   const estimate = estimateFor(job);
   if (!job || !estimate || estimate.id !== docId || job.viewedEstimateId !== docId) return;
-  if (portalMode.active) {
+  if (portalMode.active && !demoMode()) {
     await loadCustomerPortal(portalMode.token, {
       action: "decision",
       documentId: docId,
@@ -3566,7 +3604,7 @@ async function recordEstimateDecision(docId, decision, notes = "") {
     return;
   }
   const decidedAt = new Date().toISOString();
-  if (portalMode.active) {
+  if (portalMode.active && !demoMode()) {
     await loadCustomerPortal(portalMode.token, {
       action: "decision",
       documentId: docId,
@@ -3891,7 +3929,24 @@ function bindEvents() {
     const actionTarget = event.target.closest("[data-action]");
     if (!actionTarget) return;
     const action = actionTarget.dataset.action;
+    if (action === "open-stored-document") {
+      openContractorDocument(selectedJob(), actionTarget.dataset.docId).catch((error) =>
+        showToast(error.message, "error"));
+    }
     if (action === "edit-job") openJobDialog(selectedJob());
+    if (action === "schedule-job" || action === "mark-paid") {
+      if (!requireWorkspaceWriteAccess()) return;
+      openJobDialog(selectedJob());
+      if (action === "schedule-job") els.jobScheduleDetails.open = true;
+      else {
+        els.jobStatus.value = "Paid";
+        els.jobAdvancedDetails.open = true;
+        els.jobStatus.focus();
+      }
+    }
+    if (action === "review-estimate") {
+      els.jobDetail.querySelector(".estimate-summary")?.scrollIntoView({ block: "start" });
+    }
     if (action === "archive-job") setJobArchived(actionTarget.dataset.jobId, true).catch((error) => {
       console.warn("Job archive failed", error);
       showToast("Could not archive the job.", "error");
@@ -3904,7 +3959,8 @@ function bindEvents() {
       console.warn("Job delete failed", error);
       showToast("Could not delete the job.", "error");
     });
-    if (action === "send-email") sendCustomerAccessEmail().catch((error) => {
+    if (action === "send-email" && selectedJob()?.customerEmail &&
+      window.confirm(`Send the customer link to ${selectedJob().customerEmail}?`)) sendCustomerAccessEmail().catch((error) => {
       console.warn("Customer email failed", error);
       selectedJob().timeline.push("Customer email could not be sent");
       showToast("Customer email could not be sent.", "error");
@@ -3964,6 +4020,21 @@ function bindEvents() {
   els.customerPortal.addEventListener("click", (event) => {
     const actionTarget = event.target.closest("[data-action]");
     if (!actionTarget) return;
+    if (actionTarget.dataset.action === "demo-back-to-staff" && demoMode()) {
+      selectedJobId = customerJob()?.id || selectedJobId;
+      portalMode.active = false;
+      document.body.classList.remove("customer-portal-mode");
+      dashboardStage = "detail";
+      mobileDetailActive = true;
+      setView("dashboard");
+      render();
+      return;
+    }
+    if (actionTarget.dataset.action === "open-stored-document") {
+      openContractorDocument(customerJob(), actionTarget.dataset.docId).catch((error) =>
+        showToast(error.message, "error"));
+      return;
+    }
     if (actionTarget.dataset.action === "back-to-customer-list" && !portalMode.active) {
       customerViewStage = "list";
       render();
