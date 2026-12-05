@@ -1357,7 +1357,7 @@ async function loadLiveState() {
       backend.client.from("custom_fields").select("*").eq("company_id", companyId).order("created_at"),
       backend.client
         .from("jobs")
-        .select("*, customers(*), documents(*), estimate_acceptances(*), mileage_entries(*), schedule_exceptions(*)")
+        .select("*, customers(*), documents(*), estimate_acceptances(*), mileage_entries(*), schedule_exceptions(*), magic_links(estimate_document_id,provider_message_id,sent_to)")
         .eq("company_id", companyId)
         .order("created_at", { ascending: false }),
       backend.client.rpc("get_my_company_entitlement").maybeSingle(),
@@ -1412,6 +1412,10 @@ async function loadLiveState() {
   const statusByJob = new Map((updateStatuses || []).map((row) => [row.job_id, row.update_status]));
   state.jobs = (jobs || []).map((row) => ({
     ...mapDbJob(row),
+    sharedEstimateIds: (row.magic_links || []).filter((link) =>
+      link.provider_message_id && link.estimate_document_id &&
+      link.sent_to === (Array.isArray(row.customers) ? row.customers[0] : row.customers)?.email
+    ).map((link) => link.estimate_document_id),
     customerUpdateStatus: updateStatusError ? "unavailable" : statusByJob.get(row.id),
   }));
   selectedJobId = state.jobs.some((job) => job.id === previousSelectedJobId)
@@ -1527,15 +1531,18 @@ function estimateFor(job) {
   return (
     job?.documents
       .filter((doc) => doc.type === "Estimate" && doc.visibility === "Customer Visible" && doc.status !== "Archived")
-      .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))[0] || null
+      .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt) || b.id.localeCompare(a.id))[0] || null
   );
 }
 
-function estimateStatus(job) {
-  if (!estimateFor(job)) return "No estimate";
-  if (job.estimateDecision?.status === "changes") return "Changes requested";
-  if (job.estimateDecision?.status === "reject") return "Not accepted";
-  return job.acceptedEstimate?.id === estimateFor(job).id ? "Accepted" : "Needs acceptance";
+function estimateStatus(job, estimate = estimateFor(job)) {
+  if (!estimate) return "No estimate";
+  if (job.acceptedEstimate?.id === estimate.id) return "Accepted";
+  if (job.estimateDecision?.documentId === estimate.id) {
+    if (job.estimateDecision.status === "changes") return "Changes requested";
+    if (job.estimateDecision.status === "reject") return "Not accepted";
+  }
+  return job.sharedEstimateIds?.includes(estimate.id) ? "Waiting on customer acceptance" : "Not shared yet";
 }
 
 const attentionDefinitions = [
@@ -2209,6 +2216,36 @@ function renderJobs() {
   }
 }
 
+function jobNextStep(job, { estimate, nextAppointment, newCustomerDocs, canEmail, canWrite, now = new Date() }) {
+  const status = estimateStatus(job, estimate || null);
+  if (job.archivedAt) return ["Archived", "Restore this job before scheduling more work."];
+  if (job.jobStatus === "Paid") return ["All done", "Work and payment are recorded."];
+  if (!canWrite) return ["Read-only", "A workspace manager can check access in Settings."];
+  if (job.jobStatus === "Complete") return ["Your turn", "Record payment when it arrives.", "mark-paid", "Mark paid", "circle-check"];
+  if (status === "Changes requested") {
+    return ["Your turn", "The customer requested changes to the estimate.", "review-estimate", "Review requested changes", "message-square-text"];
+  }
+  if (newCustomerDocs) return ["Your turn", "The customer added files for your review.", "review-files", "Review customer files", "folder-open"];
+  if (job.customerUpdateStatus === "failed") {
+    return ["Check the update", "The last email attempt failed. Check the customer email before sending a separate link.", "edit-job", "Check customer details", "pencil-line"];
+  }
+  if (job.jobStatus === "Waiting on insurance") return ["Waiting on insurance", "Follow up when the insurer responds.", "edit-job", "Update job details", "pencil-line"];
+  if (!estimate && ["Inspected", "Estimate sent"].includes(job.jobStatus)) {
+    return ["Your turn", "Add the estimate for the customer to review.", "upload-estimate", "Upload estimate", "file-up"];
+  }
+  if (status === "Waiting on customer acceptance") return ["Waiting on customer", "The estimate email was accepted by the provider. No response has been recorded.", "review-estimate", "View estimate details", "file-text"];
+  if (status === "Not shared yet") {
+    if (canEmail) return ["Your turn", "Share the estimate so the customer can respond.", "send-email", "Share estimate link", "send"];
+    if (!job.customerEmail) return ["Your turn", "Add a customer email address before sharing the estimate.", "edit-job", "Check customer details", "pencil-line"];
+    return ["Waiting on office", "A workspace manager can share the estimate with the customer.", "review-estimate", "View estimate details", "file-text"];
+  }
+  if (nextAppointment) return ["Visit scheduled", "After the work is finished, record completion.", "complete-job", "Mark work complete", "circle-check"];
+  if (job.scheduledStart && new Date(job.scheduledStart) <= now && job.recurrenceFrequency === "none") {
+    return ["Your turn", "The scheduled visit has passed. Record completion when the work is finished.", "complete-job", "Mark work complete", "circle-check"];
+  }
+  return ["Your turn", "Choose a visit date and time.", "schedule-job", "Schedule visit", "calendar-plus"];
+}
+
 function renderJobDetail() {
   const job = selectedJob();
   if (!job) {
@@ -2242,31 +2279,22 @@ function renderJobDetail() {
   const trade = tradeForCode(job.industry);
   const showTrade = multiTradeEnabled() || !activeTradeCodes().includes(job.industry);
   const canEmail = canManageWorkspace() && Boolean(job.customerEmail);
-  const nextAction = job.archivedAt || job.jobStatus === "Paid" ? null
-    : job.jobStatus === "Complete" ? ["mark-paid", "Mark paid", "circle-check"]
-    : job.estimateDecision?.documentId === estimate?.id && job.estimateDecision?.status === "changes"
-      ? ["review-estimate", "Review requested changes", "message-square-text"]
-      : !estimate && ["Inspected", "Estimate sent"].includes(job.jobStatus)
-        ? ["upload-estimate", "Upload estimate", "file-up"]
-        : estimate && job.acceptedEstimate?.id !== estimate.id && job.estimateDecision?.documentId !== estimate.id && canEmail
-          ? ["send-email", "Share estimate link", "send"]
-          : !nextAppointment ? ["schedule-job", "Schedule visit", "calendar-plus"]
-            : ["edit-job", "Edit job", "pencil-line"];
+  const [owner, nextDescription, action, actionLabel, actionIcon] = jobNextStep(job, {
+    estimate, nextAppointment, newCustomerDocs, canEmail, canWrite: workspaceCanWrite(),
+  });
   els.detailTitle.textContent = job.name;
   els.detailStatus.textContent = job.jobStatus;
   els.detailStatus.dataset.status = job.jobStatus;
   els.jobDetail.classList.remove("empty-state");
   els.jobDetail.innerHTML = `
-    <div class="detail-actions">
-      ${nextAction?.[0] !== "edit-job" ? `<button class="ghost-button" data-action="edit-job" data-requires-write type="button">${iconMarkup("pencil-line")}<span>Edit job</span></button>` : ""}
-      ${canEmail && nextAction?.[0] !== "send-email" ? `<button class="ghost-button" data-action="send-email" data-requires-write type="button">${iconMarkup("send")}<span>Send customer link</span></button>` : ""}
-    </div>
     ${job.actionMessage ? `<div class="action-feedback" role="status">${iconMarkup("info")}<span>${escapeHtml(job.actionMessage)}</span></div>` : ""}
     <section class="job-focus">
       <div class="job-focus-action">
-        <span class="eyebrow">What happens next</span>
-        ${job.nextAction ? `<strong>${escapeHtml(job.nextAction)}</strong>` : ""}
-        ${nextAction ? `<button class="primary-button inline-section-action" data-action="${nextAction[0]}" ${nextAction[0] === "review-estimate" ? "" : "data-requires-write"} type="button">${iconMarkup(nextAction[2])}<span>${nextAction[1]}</span></button>` : ""}
+        <span class="eyebrow">Next step</span>
+        <strong>${owner}</strong>
+        <span>${nextDescription}</span>
+        ${job.nextAction ? `<small>Job note: ${escapeHtml(job.nextAction)}</small>` : ""}
+        ${action ? `<button class="primary-button inline-section-action" data-action="${action}" ${action.startsWith("review-") ? "" : "data-requires-write"} type="button">${iconMarkup(actionIcon)}<span>${actionLabel}</span></button>` : ""}
       </div>
       <div class="job-contact-line">
         <span>${iconMarkup("user-round")}<strong>${escapeHtml(job.customerName)}</strong></span>
@@ -2278,13 +2306,15 @@ function renderJobDetail() {
     <div class="job-essentials">
       <div><span>Next visit</span><strong>${nextAppointment ? formatScheduleDateTime(nextAppointment.start) : "Not scheduled"}</strong></div>
       <div><span>Estimate</span><strong>${escapeHtml(estimateStatus(job))}</strong></div>
-      <div><span>Parts</span><strong>${escapeHtml(job.materialStatus)}</strong></div>
+      <div><span>Customer update</span><strong>${updateLabel || "No update recorded"}</strong></div>
     </div>
-    <p class="fine-print">Latest customer update: <strong>${updateLabel || "No update recorded"}</strong></p>
-    <section class="plain-section estimate-summary">
+    <div class="detail-actions">
+      ${action !== "edit-job" ? `<button class="ghost-button" data-action="edit-job" data-requires-write type="button">${iconMarkup("pencil-line")}<span>Edit job</span></button>` : ""}
+      ${canEmail && action !== "send-email" ? `<button class="ghost-button" data-action="send-email" data-requires-write type="button">${iconMarkup("send")}<span>${job.sharedEstimateIds?.includes(estimate?.id) ? "Resend customer link" : "Send customer link"}</span></button>` : ""}
+    </div>
+    <section class="plain-section estimate-summary" tabindex="-1">
       <h3>Estimate</h3>
       ${renderContractorEstimateStatus(job, estimate)}
-      ${!estimate ? `<button class="ghost-button inline-section-action" data-action="upload-estimate" data-requires-write type="button">${iconMarkup("file-up")}<span>Upload estimate</span></button>` : ""}
     </section>
     <section class="plain-section schedule-summary">
       <h3>Schedule</h3>
@@ -2298,11 +2328,11 @@ function renderJobDetail() {
         </div>
       ` : `<p>No appointment time has been scheduled.</p>`}
     </section>
-    <details class="detail-disclosure" ${newCustomerDocs ? "open" : ""}>
+    <details class="detail-disclosure job-files">
       <summary>${iconMarkup("folder-open")}<span><strong>Files</strong><small>${activeDocuments.length} active · ${newCustomerDocs} new from customer</small></span>${iconMarkup("chevron-down")}</summary>
       <div class="disclosure-content">
         <div class="section-actions">
-          <button class="ghost-button" data-action="upload-estimate" data-requires-write type="button">${iconMarkup("file-up")}<span>Upload estimate</span></button>
+          ${action !== "upload-estimate" ? `<button class="ghost-button" data-action="upload-estimate" data-requires-write type="button">${iconMarkup("file-up")}<span>Upload estimate</span></button>` : ""}
           <button class="ghost-button" data-action="upload-staff-doc" data-requires-write type="button">${iconMarkup("share-2")}<span>Share file</span></button>
         </div>
         <div class="document-list">${renderDocumentList(activeDocuments)}</div>
@@ -2339,26 +2369,26 @@ function renderContractorEstimateStatus(job, estimate) {
   if (!estimate) {
     return `
       <p>No estimate has been uploaded for this customer yet.</p>
-      <p class="fine-print">Use the Upload estimate action above when the estimate is ready.</p>
     `;
   }
-  const decision = job.estimateDecision;
+  const status = estimateStatus(job, estimate);
+  const decision = job.estimateDecision?.documentId === estimate.id ? job.estimateDecision : null;
   const decisionLabel = decision?.status === "changes"
     ? "Customer requested changes"
     : decision?.status === "reject"
       ? "Customer did not accept"
-      : job.acceptedEstimate
+      : status === "Accepted"
         ? "Customer accepted"
         : "";
   return `
     <div class="estimate-status-card">
       <span>
         <strong>${escapeHtml(estimate.name)}</strong>
-        <small>Version ${escapeHtml(estimate.version || 1)} / ${job.acceptedEstimate ? `Accepted ${formatDateTime(job.acceptedEstimate.acceptedAt)}` : "Waiting on customer acceptance"}</small>
+        <small>Version ${escapeHtml(estimate.version || 1)}</small>
       </span>
       <span class="document-row-actions">
         ${renderDocumentOpenAction(estimate, "Open estimate")}
-        <em>${escapeHtml(estimateStatus(job))}</em>
+        <em>${escapeHtml(status)}</em>
       </span>
     </div>
     ${decisionLabel ? `
@@ -3142,8 +3172,9 @@ async function sendCustomerAccessEmail() {
   if (backend.live) {
     job.actionMessage = "Sending customer email...";
     render();
-    const { error } = await backend.client.functions.invoke("send-magic-link", {
-      body: { jobId: job.id, emailType: "access" },
+    const estimateDocumentId = estimateFor(job)?.id;
+    const { data, error } = await backend.client.functions.invoke("send-magic-link", {
+      body: { jobId: job.id, emailType: "access", estimateDocumentId },
     });
     if (error) {
       const message = await edgeFunctionErrorMessage(error, "Customer email could not be sent.");
@@ -3152,6 +3183,9 @@ async function sendCustomerAccessEmail() {
       job.actionMessage = message;
       showToast(message, "error");
     } else {
+      if (data?.recordedEstimateId && data.recordedEstimateId === estimateDocumentId) {
+        job.sharedEstimateIds = [...new Set([...(job.sharedEstimateIds || []), estimateDocumentId])];
+      }
       job.magicLinkLastSent = new Date().toISOString();
       job.timeline.push(`Customer access email sent to ${job.customerEmail}`);
       job.actionMessage = `Customer email sent to ${job.customerEmail}.`;
@@ -3934,18 +3968,25 @@ function bindEvents() {
         showToast(error.message, "error"));
     }
     if (action === "edit-job") openJobDialog(selectedJob());
-    if (action === "schedule-job" || action === "mark-paid") {
+    if (["schedule-job", "mark-paid", "complete-job"].includes(action)) {
       if (!requireWorkspaceWriteAccess()) return;
       openJobDialog(selectedJob());
       if (action === "schedule-job") els.jobScheduleDetails.open = true;
       else {
-        els.jobStatus.value = "Paid";
+        els.jobStatus.value = action === "mark-paid" ? "Paid" : "Complete";
         els.jobAdvancedDetails.open = true;
         els.jobStatus.focus();
       }
     }
     if (action === "review-estimate") {
-      els.jobDetail.querySelector(".estimate-summary")?.scrollIntoView({ block: "start" });
+      els.jobDetail.querySelector(".estimate-summary")?.focus();
+    }
+    if (action === "review-files") {
+      const files = els.jobDetail.querySelector(".job-files");
+      if (files) {
+        files.open = true;
+        files.querySelector("summary")?.focus();
+      }
     }
     if (action === "archive-job") setJobArchived(actionTarget.dataset.jobId, true).catch((error) => {
       console.warn("Job archive failed", error);
@@ -3960,7 +4001,7 @@ function bindEvents() {
       showToast("Could not delete the job.", "error");
     });
     if (action === "send-email" && selectedJob()?.customerEmail &&
-      window.confirm(`Send the customer link to ${selectedJob().customerEmail}?`)) sendCustomerAccessEmail().catch((error) => {
+      window.confirm(`Send the customer link to ${selectedJob().customerEmail}? An earlier link may stop working.`)) sendCustomerAccessEmail().catch((error) => {
       console.warn("Customer email failed", error);
       selectedJob().timeline.push("Customer email could not be sent");
       showToast("Customer email could not be sent.", "error");

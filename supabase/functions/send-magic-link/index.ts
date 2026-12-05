@@ -5,6 +5,7 @@ type CustomerAccessRequest = {
   jobId: string;
   emailType?: "access" | "job_update";
   changes?: unknown;
+  estimateDocumentId?: string;
 };
 
 const brandingBucket = "company-branding";
@@ -149,11 +150,15 @@ serve(async (req) => {
 
   const { data: member, error: memberError } = await supabase
     .from("company_members")
-    .select("id")
+    .select("id,role")
     .eq("company_id", job.company_id)
     .eq("user_id", authData.user.id)
+    .eq("status", "active")
     .single();
   if (memberError || !member) return jsonResponse(req, { error: "You do not have access to this job" }, 403);
+  if (messageType === "access" && !["owner", "admin", "office_manager"].includes(member.role)) {
+    return jsonResponse(req, { error: "Only a workspace manager can send the customer link" }, 403);
+  }
 
   try {
     if (!await companyCanWrite(supabase, String(job.company_id))) {
@@ -206,6 +211,24 @@ serve(async (req) => {
     });
   }
 
+  let estimateDocumentId: string | null = null;
+  if (payload.estimateDocumentId) {
+    const { data: estimate, error: estimateError } = await supabase.from("documents")
+      .select("id")
+      .eq("company_id", job.company_id)
+      .eq("job_id", job.id)
+      .eq("document_type", "Estimate")
+      .eq("visibility", "Customer Visible")
+      .neq("status", "Archived")
+      .order("created_at", { ascending: false })
+      .order("id", { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    if (estimateError || estimate?.id !== payload.estimateDocumentId) {
+      return jsonResponse(req, { error: "The estimate changed. Reopen the job before sharing." }, 409);
+    }
+    estimateDocumentId = estimate.id;
+  }
   const token = crypto.randomUUID() + crypto.randomUUID().replaceAll("-", "");
   const tokenHash = await sha256(token);
   const now = new Date().toISOString();
@@ -220,6 +243,7 @@ serve(async (req) => {
     sent_to: customer.email,
     channel: "email",
     message_type: messageType,
+    estimate_document_id: estimateDocumentId,
     expires_at: expiresAt,
   }).select("id").single();
   if (insertError || !newLink) return jsonResponse(req, { error: "Could not create customer link" }, 500);
@@ -278,8 +302,10 @@ serve(async (req) => {
   } catch {
     providerMessageId = null;
   }
+  let recordedEstimateId: string | null = null;
   if (providerMessageId) {
-    await supabase.from("magic_links").update({ provider_message_id: providerMessageId }).eq("id", newLink.id);
+    const { error } = await supabase.from("magic_links").update({ provider_message_id: providerMessageId }).eq("id", newLink.id);
+    if (!error) recordedEstimateId = estimateDocumentId;
   }
 
   await supabase
@@ -290,5 +316,5 @@ serve(async (req) => {
     .lte("created_at", now)
     .gt("expires_at", now);
 
-  return jsonResponse(req, { ok: true, expiresAt, messageType });
+  return jsonResponse(req, { ok: true, expiresAt, messageType, recordedEstimateId });
 });
