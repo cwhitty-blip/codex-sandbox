@@ -107,3 +107,21 @@
 .bible-result strong{font-size:14px}
 .bible-setting-card>strong{font-size:19px}
 @media(max-width:390px){.bible-location{padding-left:10px}.bible-location-label{font-size:7px}.bible-location strong{font-size:14px}.bible-reader-hint{font-size:11px}.bible-tab small{font-size:10px}}
+
+/* Bible v49: official CSB reader inside Calculator */
+.bible-app.csb-online .bible-main{overflow:hidden;background:var(--bible-card)}
+.bible-app.csb-online .bible-tabs{grid-template-columns:1fr}
+.csb-online-page{height:100%;min-height:0;display:grid;grid-template-rows:auto minmax(320px,1fr) auto;background:var(--bible-bg)}
+.csb-online-head{padding:18px 17px 14px;border-bottom:1px solid var(--bible-line);background:var(--bible-card)}
+.csb-online-head small{color:var(--bible-accent);font-size:9px;font-weight:900;letter-spacing:.12em}
+.csb-online-head h1{margin:4px 0 3px;color:var(--bible-text);font:750 25px/1.12 -apple-system,BlinkMacSystemFont,"SF Pro Display","Segoe UI",sans-serif;letter-spacing:-.035em}
+.csb-online-head p{margin:0;color:var(--bible-muted);font-size:12px;line-height:1.4}
+.csb-frame-wrap{position:relative;min-height:0;background:#fff}
+.csb-frame{display:block;width:100%;height:100%;border:0;background:#fff}
+.csb-frame-loading{position:absolute;inset:0;display:grid;place-items:center;padding:24px;background:var(--bible-card);color:var(--bible-muted);font-size:13px;text-align:center;z-index:1}
+.csb-online-message{align-self:center;display:grid;gap:6px;margin:24px;padding:28px 20px;border:1px solid var(--bible-line);border-radius:16px;background:var(--bible-card);text-align:center}
+.csb-online-message strong{color:var(--bible-text);font-size:18px}
+.csb-online-message span{color:var(--bible-muted);font-size:13px;line-height:1.45}
+.csb-online-footer{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:9px 12px;border-top:1px solid var(--bible-line);background:var(--bible-card);color:var(--bible-muted);font-size:10px}
+.csb-official-link{flex:0 0 auto;border-radius:9px;padding:8px 10px;background:var(--bible-accent);color:#fff;text-decoration:none;font-size:11px;font-weight:800}
+@media(max-width:390px){.csb-online-head{padding:14px 13px 11px}.csb-online-head h1{font-size:21px}.csb-online-footer{align-items:flex-start;flex-direction:column}.csb-official-link{align-self:stretch;text-align:center}}
